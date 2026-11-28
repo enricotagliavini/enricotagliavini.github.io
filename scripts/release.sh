@@ -349,8 +349,16 @@ create_release() {
   # pointing at it — use the release tag, which also becomes this release's git
   # tag (matching releases 1.0.x).
   git tag "${REPO_NAME}-${version}" "$marker_sha" >/dev/null
-  git push origin "${REPO_NAME}-${version}" \
-    || die "could not push release marker/tag — aborting before publishing"
+  if ! git push origin "${REPO_NAME}-${version}"; then
+    # The push failed before anything was published, so drop the local tag —
+    # `git tag -d` (not `rm -f`, which cannot touch a ref). This also drops its
+    # now-orphaned marker commit. On success below we leave it in place, so
+    # this release stays cleanly re-runnable with the same version after a
+    # retry that eventually pushes.
+    git tag -d "${REPO_NAME}-${version}" >/dev/null \
+      || die "could not delete stale local tag '${REPO_NAME}-${version}' — aborting before publishing"
+    die "could not push release marker/tag '${REPO_NAME}-${version}' — aborting before publishing"
+  fi
 
   gh release create "${REPO_NAME}-${version}" \
     --title "${REPO_NAME} ${version}" \

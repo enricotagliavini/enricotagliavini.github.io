@@ -85,7 +85,9 @@ CI actions.
   already served — tagging main's already-served HEAD would make the release
   deploy a no-op. The marker is a bare commit (no branch): `main` history stays
   clean, and git pushes it alongside the tag so it stays reachable for the
-  workflow's checkout.
+  workflow's checkout. If that push fails, the local tag is removed (nothing was
+  published yet), so the same version can be retried cleanly; a successful push
+  leaves it in place.
 - Two triggers, **non-redundant**: `push: main` deploys home-page edits (which
   create no release) and always redeploys the latest release asset;
   `release: published` deploys a freshly published release. Publishing a release
