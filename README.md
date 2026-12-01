@@ -46,7 +46,7 @@ minutes later. To publish a new version, always use a new version string
 (existing tags are rejected). The local tarball is removed automatically by
 `release.sh` — on success or failure — so nothing is left behind.
 
-Requirements: `gh`, `zstd`, `createrepo_c`, `git`.
+Requirements: `gh`, `zstd`, `createrepo_c`, `git`, `gpg` (to sign RPMs).
 
 ## Installing on a client
 
@@ -60,19 +60,22 @@ repos — binaries enabled, source and debuginfo disabled:
 name=AI Custom Infra
 baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra/$releasever/$basearch/
 enabled=1
-gpgcheck=0
+gpgcheck=1
+gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra/rpm-sign-key.pub
 
 [ai-custom-infra-source]
 name=AI Custom Infra - Source
 baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra-source/$releasever/$basearch/
 enabled=0
-gpgcheck=0
+gpgcheck=1
+gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra-source/rpm-sign-key.pub
 
 [ai-custom-infra-debuginfo]
 name=AI Custom Infra - Debuginfo
 baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra-debuginfo/$releasever/$basearch/
 enabled=0
-gpgcheck=0
+gpgcheck=1
+gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra-debuginfo/rpm-sign-key.pub
 ```
 
 Save as `/etc/yum.repos.d/ai-custom-infra.repo`, then `sudo dnf makecache`.
@@ -116,6 +119,11 @@ no longer resolves, since `repodata/` now lives under the versioned tree.
   site content but a unique SHA. GitHub Pages caches a deployment per commit SHA
   and would otherwise skip re-deploying one it already served, so this forces a
   rebuild every release.
-- Packages are unsigned (hence `gpgcheck=0`). If GPG signing is added later,
-  update the snippet above and the workflow's `web/` copy.
+- Each RPM is signed with Enrico's OpenPGP key (id BA6964F5F824913C), so
+  clients set `gpgcheck=1` and point `gpgkey=` at the per-repo public key,
+  served from `<repo>/rpm-sign-key.pub` (a stable URL independent of
+  `$releasever`). That key ships inside every archive and is embedded in the
+  generated `.repo` file by `scripts/build-site.py`. `scripts/release.sh` signs
+  all RPMs before building the tarball (needs an unlocked private key on the
+  build host; pass `RPM_SIGN_SECRET_KEY` to import one into a throwaway keyring).
 - See `AGENTS.md` for the invariants an agent (or a tired future you) must not break.

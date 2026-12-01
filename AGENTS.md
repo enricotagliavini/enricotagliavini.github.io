@@ -121,19 +121,22 @@ dnf --disablerepo='*' --repofrompath=aci,https://enricotagliavini.github.io/repo
 name=AI Custom Infra
 baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra/$releasever/$basearch/
 enabled=1
-gpgcheck=0
+gpgcheck=1
+gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra/rpm-sign-key.pub
 
 [ai-custom-infra-source]
 name=AI Custom Infra - Source
 baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra-source/$releasever/$basearch/
 enabled=0
-gpgcheck=0
+gpgcheck=1
+gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra-source/rpm-sign-key.pub
 
 [ai-custom-infra-debuginfo]
 name=AI Custom Infra - Debuginfo
 baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra-debuginfo/$releasever/$basearch/
 enabled=0
-gpgcheck=0
+gpgcheck=1
+gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra-debuginfo/rpm-sign-key.pub
 ```
 
 Each baseurl ends in the literal `$releasever/$basearch`: the generated file is
@@ -141,10 +144,14 @@ the mirror of what `scripts/build-site.py` emits, which writes that template
 verbatim and never substitutes concrete values — `dnf` expands them at runtime
 from the client's OS/arch. Clients using the old flat URLs (e.g.
 `.../repositories/ai-custom-infra/`) no longer resolve; `repodata/` now lives
-under the versioned tree.
+under the versioned tree. The per-repo `gpgkey=` points at
+`<repo>/rpm-sign-key.pub` (a stable URL independent of `$releasever`), which is
+served alongside the repos and ships inside every archive.
 
-Packages are unsigned. If GPG signing is introduced, all three places
-(`web/index.html`, `README.md`, this file) must change together.
+All RPMs are signed with Enrico's OpenPGP key (id BA6964F5F824913C); clients
+verify them with `gpgcheck=1` + the above `gpgkey=`. If signing were ever
+removed or the key changed, all three places (`web/index.html`, `README.md`,
+this file) must change together.
 
 ## Status (2026-11-13)
 
