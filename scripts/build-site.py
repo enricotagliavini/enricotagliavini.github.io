@@ -107,7 +107,8 @@ def render_repo_file() -> str:
             f"name={name}\n"
             f"baseurl={BASE_URL}/{repo}/$releasever/$basearch/\n"
             f"enabled={enabled}\n"
-            "gpgcheck=0"
+            "gpgcheck=1\n"
+            f"gpgkey={BASE_URL}/{repo}/rpm-sign-key.pub\n"
         )
     return "\n\n".join(sections) + "\n"
 
