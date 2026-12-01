@@ -25,12 +25,14 @@ CI actions.
   and leaves the input untouched; `--force` skips the confirmation prompt.
 - `.github/workflows/deploy.yml` — the only CI. Deploys `web/` + the release
   asset to GitHub Pages (Pages source must stay "GitHub Actions"; published
-  via `actions/deploy-pages`). `deploy-pages` fetches the Pages artifact via
-  the eventually-consistent Actions API, so it can intermittently fail with
-  "No artifacts named github-pages were found" right after upload — a
-  readiness poll (`Wait for Pages artifact to be ready`, gated by the new
-  `actions: read` permission) retries that condition before deploy rather than
-  a blind sleep; the residual rare failure still needs a manual re-run.
+  via `actions/deploy-pages`). `deploy-pages` fetches the artifact metadata via
+  the eventually-consistent **twirp** control-service (a DIFFERENT backend than
+  the REST API the readiness poll queries), so the poll can pass while
+  deploy-pages' read returns zero; deploy-pages@v5 does not retry that fetch, so
+  the deploy step **retries (3 attempts, ~20s apart)** to close that residual
+  race. The readiness poll (`Wait for Pages artifact to be ready`, gated by
+  `actions: read`) is kept as a cheap early hedge. A manual re-run is now only
+  needed in the rare case all 3 attempts fail.
 - `dist/` — tarball output (gitignored, never committed).
 
 ## Hard constraints (do not break)

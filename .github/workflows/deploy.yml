@@ -18,12 +18,13 @@
 # deploy-pages) + preinstalled runner tools (gh, zstd, tar). See AGENTS.md
 # for the invariants.
 #
-# deploy-pages fetches the github-pages artifact via the (eventually
-# consistent) Actions API, so it can fail with "No artifacts named
-# github-pages were found" right after upload. A readiness poll before the
-# deploy retries that condition (a capped, principled version of a sleep);
-# the residual rare failure still fails the job. `actions: read` above lets gh
-# query the artifact.
+# deploy-pages fetches the artifact metadata via the (eventually
+# consistent) twirp control-service (ACTIONS_RESULTS_URL / ListArtifacts), a
+# DIFFERENT backend from the REST API the readiness poll queries — so the poll
+# can pass while deploy-pages' read returns zero, and deploy-pages@v5 does not
+# retry that single fetch. The deploy step below therefore retries (3 attempts)
+# to close that residual race; the readiness poll is kept as a cheap early
+# hedge. `actions: read` above lets gh query the artifact.
 
 name: deploy
 
@@ -51,7 +52,10 @@ jobs:
     timeout-minutes: 30
     environment:
       name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
+      # Attempt 3 carries id: deployment; if an earlier attempt succeeds the
+      # later steps are skipped and their page_url is empty, so fall back to
+      # whichever attempt actually deployed.
+      url: ${{ steps.deployment.outputs.page_url || steps.deploy2.outputs.page_url || steps.deploy1.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
 
@@ -149,13 +153,13 @@ jobs:
         with:
           path: build
 
-      # deploy-pages fetches the github-pages artifact via the (eventually
-      # consistent) Actions API, so it can fail with "No artifacts named
-      # github-pages were found" right after upload. Poll for THIS run's
-      # artifact to be listed (scoped by workflow_run.id: the repository-level
-      # list spans every run, so an unfiltered count never settles on 1)
-      # rather than guessing a delay: a capped, principled version of a sleep.
-      # The residual rare race still fails the job (needs a manual re-run).
+      # HEDGE only: deploy-pages reads the artifact from the twirp
+      # control-service (a different backend than this REST poll), so passing
+      # this step does not guarantee the deploy will succeed — the retry below
+      # handles that. This poll still catches the common "not yet propagated"
+      # case early, so deploy-pages rarely has to retry. Scoped by
+      # workflow_run.id (the repository-level list spans every run, so an
+      # unfiltered count never settles on 1).
       - name: Wait for Pages artifact to be ready
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -173,6 +177,39 @@ jobs:
           done
           echo "github-pages artifact ready"
 
-      - name: Deploy to GitHub Pages
+      # deploy-pages reads the artifact from the twirp control-service and does
+      # not retry that fetch (see file header). Retry the deploy here: attempts
+      # 1 & 2 tolerate failure and are skipped once an earlier attempt
+      # succeeds; attempt 3 is unconditionally last and fails the job if it
+      # fails. The failure is at the metadata fetch, before any Pages
+      # deployment is created, so retries create no duplicate deployments.
+      # The ~20s wait between attempts lets the twirp backend settle.
+      - name: Deploy to GitHub Pages (attempt 1)
+        id: deploy1
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages
+
+      - name: Wait before retry 1
+        if: steps.deploy1.outcome == 'failure'
+        run: sleep 20
+
+      - name: Deploy to GitHub Pages (attempt 2)
+        if: steps.deploy1.outcome == 'failure'
+        id: deploy2
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages
+
+      - name: Wait before retry 2
+        if: steps.deploy1.outcome == 'failure' && steps.deploy2.outcome == 'failure'
+        run: sleep 20
+
+      - name: Deploy to GitHub Pages (attempt 3)
+        if: steps.deploy1.outcome == 'failure' && steps.deploy2.outcome == 'failure'
         id: deployment
         uses: actions/deploy-pages@v5
+        with:
+          artifact_name: github-pages
