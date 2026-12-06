@@ -371,14 +371,16 @@ publish_sign_key() {
   done
 }
 
-# Regenerate repodata for every versioned tree so the freshly added signatures
-# (from sign_rpms) land in the metadata dnf reads. Each <repo>/$releasever/$basearch/
-# is its own leaf; one repomd.xml per leaf.
+# Regenerate repodata for every versioned leaf tree so the freshly added
+# signatures (from sign_rpms) land in the metadata dnf reads. Each
+# <repo>/$releasever/$basearch/ leaf holds only RPMs, and createrepo_c places
+# repodata/ alongside them (one repomd.xml per leaf). Runs on the staged copy
+# only; the caller's input is never touched.
 index_repos() {
   local leaf
   for leaf in "$stage_dir/repo"/*/*/*/; do
-    [ -f "${leaf}repodata/repomd.xml" ] || continue
-    regenerate_repodata "$(dirname -- "${leaf%/repodata}")"
+    [ -d "$leaf" ] || continue
+    regenerate_repodata "$leaf"
   done
 }
 
@@ -390,7 +392,7 @@ verify_repos() {
   for repo in "${REPOS[@]}"; do
     repomd_count=$(find "$stage_dir/repo/$repo" -name repomd.xml -type f | wc -l)
     [ "$repomd_count" -ge 1 ] \
-      || die "$repo: createrepo_c did not produce repomd.xml (expected one per <repo>/$releasever/$basearch/)"
+      || die "$repo: createrepo_c did not produce repomd.xml (expected one per <repo>/\$releasever/\$basearch/)"
     rpm_count=$(find "$stage_dir/repo/$repo" -name '*.rpm' -type f | wc -l)
     [ "$rpm_count" -ge 1 ] \
       || die "$repo: no .rpm files — nothing classified into it (check names?)"
