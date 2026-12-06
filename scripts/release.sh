@@ -48,7 +48,7 @@
 
 # Signing flow (see the functions below): before the tarball is written, every
 # staged RPM is signed with Enrico's OpenPGP key (id BA6964F5F824913C) via
-# `rpm --addsig`. rpm-sign-key.pub is copied into each published repo dir so it
+# `rpmsign --addsign`. rpm-sign-key.pub is copied into each published repo dir so it
 # ships in the archive and is served from <repo>/rpm-sign-key.pub (a stable URL,
 # since the key never changes between releases — unlike the versioned
 # $releasever/ tree), and it is embedded in the generated .repo file as gpgkey=
@@ -333,23 +333,24 @@ setup_signing() {
       || die "signing key ${SIGN_KEY} not found as a secret key (check RPM_SIGN_SECRET_KEY / your gpg keyring)"
 }
 
-# Sign every staged RPM with Enrico's GPG key. `rpm --addsig` writes a
-# <package>.rpm.repodata.sig sidecar next to each package without rewriting it,
-# so repodata must be regenerated afterwards (see index_repos) — otherwise the
-# signatures are not carried in the metadata dnf reads. Skipped under --dry-run,
-# since that mode previews the layout without needing the private key. If any
-# RPM fails to sign (e.g. the private key is not imported/unlocked), print the
-# error once and abort the release — never publish an unsigned tarball. Runs on
-# the staged copy only; the caller's input is never touched.
+# Sign every staged RPM with Enrico's OpenPGP key. On rpm v6 signing lives in
+# the `rpmsign` front-end: `rpmsign --addsign` inserts a new OpenPGP signature
+# in place (the payload is not rewritten), so repodata must be regenerated
+# afterwards (see index_repos) — otherwise the signature is not carried in the
+# metadata dnf reads. `--key-id` selects the key; the keyring is $GNUPGHOME,
+# i.e. the caller's default keyring when unset, or the throwaway keyring that
+# setup_signing exports when RPM_SIGN_SECRET_KEY is set. The legacy `rpm
+# --addsig` / `__gpg_name` options no longer exist in rpm v6, so they are not
+# used. Skipped under --dry-run, since that mode previews the layout without
+# needing the private key. If any RPM fails to sign (e.g. the private key is not
+# imported/unlocked), print the error once and abort the release — never publish
+# an unsigned tarball. Runs on the staged copy only; the caller's input is never
+# touched.
 sign_rpms() {
   local rpm base
   while IFS= read -r -d '' rpm; do
     base=$(basename -- "$rpm")
-    if rpm \
-        --define "__gpg_name ${SIGN_KEY}" \
-        --define "__gpg_home ${GNUPGHOME}" \
-        --addsig --nosigaddpkgs \
-        "$rpm" 2>/dev/null; then
+    if rpmsign --key-id "${SIGN_KEY}" --addsign "$rpm" 2>/dev/null; then
       :
     else
       die "could not sign '$base' (is the signing key available?) — aborting without creating a release"
