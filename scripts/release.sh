@@ -336,9 +336,11 @@ setup_signing() {
 # Sign every staged RPM with Enrico's GPG key. `rpm --addsig` writes a
 # <package>.rpm.repodata.sig sidecar next to each package without rewriting it,
 # so repodata must be regenerated afterwards (see index_repos) — otherwise the
-# signatures are not carried in the metadata dnf reads. Runs on the staged copy
-# only; the caller's input is never touched. Skipped under --dry-run, since that
-# mode previews the layout without needing the private key.
+# signatures are not carried in the metadata dnf reads. Skipped under --dry-run,
+# since that mode previews the layout without needing the private key. If any
+# RPM fails to sign (e.g. the private key is not imported/unlocked), print the
+# error once and abort the release — never publish an unsigned tarball. Runs on
+# the staged copy only; the caller's input is never touched.
 sign_rpms() {
   local rpm base
   while IFS= read -r -d '' rpm; do
@@ -350,7 +352,7 @@ sign_rpms() {
         "$rpm" 2>/dev/null; then
       :
     else
-      echo "  warning: could not sign '$base' (is the signing key available?)" >&2
+      die "could not sign '$base' (is the signing key available?) — aborting without creating a release"
     fi
   done < <(find "$stage_dir/repo" -name '*.rpm' -type f -print0)
 }
