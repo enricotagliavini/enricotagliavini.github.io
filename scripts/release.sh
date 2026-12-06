@@ -43,7 +43,19 @@
 #
 # Requirements: createrepo_c, zstd, tar (with zstd support), dnf (for
 # `dnf repomanage`, used to purge old packages), git, gh (authenticated, e.g.
-# via `gh auth login` or GH_TOKEN).
+# via `gh auth login` or GH_TOKEN), gpg (for signing RPMs; required unless
+# --dry-run).
+
+# Signing flow (see the functions below): before the tarball is written, every
+# staged RPM is signed with Enrico's OpenPGP key (id BA6964F5F824913C) via
+# `rpmsign --addsign`. rpm-sign-key.pub is copied into each published repo dir so it
+# ships in the archive and is served from <repo>/rpm-sign-key.pub (a stable URL,
+# since the key never changes between releases — unlike the versioned
+# $releasever/ tree), and it is embedded in the generated .repo file as gpgkey=
+# alongside gpgcheck=1. The signing PRIVATE key must be unlocked/unencrypted and
+# importable on the build host (default: your gpg keyring; or pass
+# RPM_SIGN_SECRET_KEY). --dry-run stages the public key but skips signing, since
+# it only previews the layout without writing the tarball.
 
 set -euo pipefail
 
@@ -51,6 +63,20 @@ REPO_NAME="ai-custom-infra"
 SITE_URL="https://enricotagliavini.github.io/repositories/ai-custom-infra"
 # The three repos published under the archive root, in order.
 REPOS=("$REPO_NAME" "${REPO_NAME}-source" "${REPO_NAME}-debuginfo")
+
+# Project root (dir holding this scripts/), used for paths relative to here.
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+
+# --- GPG signing (key id BA6964F5F824913C) ---
+# RPMs are signed before the tarball is written so dnf clients can verify them
+# with gpgcheck=1. The signing PRIVATE key must be importable on the build host:
+#   - default: assume it is already imported into your gpg keyring, or
+#   - set RPM_SIGN_SECRET_KEY to a .asc file, imported into a throwaway GNUPGHOME
+#     (see setup_signing). The PUBLIC key (rpm-sign-key.pub) ships with every
+#     archive and is embedded in the generated .repo file as gpgkey=.
+SIGN_KEY="${RPM_SIGN_KEY:-BA6964F5F824913C}"
+SIGN_PUBKEY="${ROOT}/rpm-sign-key.pub"
+GNUPGHOME=""
 
 # --- state (filled by parse_args) ---
 repo_dir=""
@@ -265,16 +291,16 @@ reorganize() {
     cp -a -- "$rpm" "$dest/"
   done < <(find "$stage_dir/input" -name '*.rpm' -type f -print0)
 
-  # Regenerate repodata for each versioned tree, alongside the RPMs
-  # (full regenerate: deterministic, drops stale references). createrepo_c
-  # places repodata/ at the directory it indexes, so point it at each leaf tree
-  # (<repo>/$releasever/$basearch/, which holds only RPMs) rather than the repo
-  # root — that is where build-site.py points the baseurl.
-  local repo_tree
-  for repo_tree in "$root"/*/*/*/; do
-    [ -d "$repo_tree" ] || continue
-    regenerate_repodata "$repo_tree"
-  done
+  # Sign every staged RPM (binaries, source, debuginfo) with Enrico's GPG key,
+  # then regenerate repodata once so the metadata carries the new signatures.
+  # Always stage the public key (so you can inspect the archive in --dry-run);
+  # signing itself needs the private key and is skipped for --dry-run. This runs
+  # on the staged copy only — the caller's input is never touched here.
+  publish_sign_key
+  if [ "$dry_run" -ne 1 ]; then
+    sign_rpms
+  fi
+  index_repos
 }
 
 # Full regenerate (not --update): deterministic output, no stale metadata files
@@ -287,6 +313,77 @@ regenerate_repodata() {
   createrepo_c --general-compress-type=zstd "$repo_dir" >/dev/null
 }
 
+# Prepare GPG for signing: choose an isolated keyring when RPM_SIGN_SECRET_KEY
+# points at an .asc (import it into a throwaway GNUPGHOME), otherwise reuse the
+# caller's default keyring. Then confirm the secret key is actually available —
+# a silent failure here would risk signing with the wrong or no key, so we fail
+# loudly instead of producing an unsigned tarball.
+setup_signing() {
+  GNUPGHOME=""
+  if [ -n "${RPM_SIGN_SECRET_KEY:-}" ] && [ -f "$RPM_SIGN_SECRET_KEY" ]; then
+    GNUPGHOME=$(mktemp -d)
+    export GNUPGHOME
+    gpg --homedir "$GNUPGHOME" --import "$RPM_SIGN_SECRET_KEY" \
+      || die "could not import signing key from '$RPM_SIGN_SECRET_KEY' (is it readable?)"
+  fi
+  # Confirm the private key exists and is of the expected type before we rely on it.
+  gpg --list-secret-keys --with-colons "$SIGN_KEY" \
+    | awk -F: '/^rec:/ {print $5; exit}' \
+    | grep -q "^RSA:" \
+      || die "signing key ${SIGN_KEY} not found as a secret key (check RPM_SIGN_SECRET_KEY / your gpg keyring)"
+}
+
+# Sign every staged RPM with Enrico's OpenPGP key. On rpm v6 signing lives in
+# the `rpmsign` front-end: `rpmsign --addsign` inserts a new OpenPGP signature
+# in place (the payload is not rewritten), so repodata must be regenerated
+# afterwards (see index_repos) — otherwise the signature is not carried in the
+# metadata dnf reads. `--key-id` selects the key; the keyring is $GNUPGHOME,
+# i.e. the caller's default keyring when unset, or the throwaway keyring that
+# setup_signing exports when RPM_SIGN_SECRET_KEY is set. The legacy `rpm
+# --addsig` / `__gpg_name` options no longer exist in rpm v6, so they are not
+# used. Skipped under --dry-run, since that mode previews the layout without
+# needing the private key. If any RPM fails to sign (e.g. the private key is not
+# imported/unlocked), print the error once and abort the release — never publish
+# an unsigned tarball. Runs on the staged copy only; the caller's input is never
+# touched.
+sign_rpms() {
+  local rpm base
+  while IFS= read -r -d '' rpm; do
+    base=$(basename -- "$rpm")
+    if rpmsign --key-id "${SIGN_KEY}" --addsign "$rpm" 2>/dev/null; then
+      :
+    else
+      die "could not sign '$base' (is the signing key available?) — aborting without creating a release"
+    fi
+  done < <(find "$stage_dir/repo" -name '*.rpm' -type f -print0)
+}
+
+# Copy the public key into each published repo dir so it ships inside the
+# archive and is served from <repo>/rpm-sign-key.pub (a stable URL independent
+# of $releasever, unlike the versioned tree). Runs even under --dry-run so you
+# can inspect the archive before publishing.
+publish_sign_key() {
+  local repo
+  for repo in "${REPOS[@]}"; do
+    mkdir -p -- "$stage_dir/repo/$repo"
+    cp -f -- "$SIGN_PUBKEY" "$stage_dir/repo/$repo/rpm-sign-key.pub" \
+      || die "could not copy rpm-sign-key.pub into '$repo' (missing $SIGN_PUBKEY?)"
+  done
+}
+
+# Regenerate repodata for every versioned leaf tree so the freshly added
+# signatures (from sign_rpms) land in the metadata dnf reads. Each
+# <repo>/$releasever/$basearch/ leaf holds only RPMs, and createrepo_c places
+# repodata/ alongside them (one repomd.xml per leaf). Runs on the staged copy
+# only; the caller's input is never touched.
+index_repos() {
+  local leaf
+  for leaf in "$stage_dir/repo"/*/*/*/; do
+    [ -d "$leaf" ] || continue
+    regenerate_repodata "$leaf"
+  done
+}
+
 # Fail if any repo is not a usable DNF repo: each must have repomd.xml (one per
 # <repo>/$releasever/$basearch/, since repodata now sits alongside the RPMs)
 # and at least one .rpm.
@@ -295,7 +392,7 @@ verify_repos() {
   for repo in "${REPOS[@]}"; do
     repomd_count=$(find "$stage_dir/repo/$repo" -name repomd.xml -type f | wc -l)
     [ "$repomd_count" -ge 1 ] \
-      || die "$repo: createrepo_c did not produce repomd.xml (expected one per <repo>/$releasever/$basearch/)"
+      || die "$repo: createrepo_c did not produce repomd.xml (expected one per <repo>/\$releasever/\$basearch/)"
     rpm_count=$(find "$stage_dir/repo/$repo" -name '*.rpm' -type f | wc -l)
     [ "$rpm_count" -ge 1 ] \
       || die "$repo: no .rpm files — nothing classified into it (check names?)"
