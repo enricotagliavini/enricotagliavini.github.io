@@ -6,10 +6,18 @@
 # Combines what used to be scripts/package-repo.sh and scripts/publish-release.sh
 # into a single, single-purpose tool:
 #
-#   1. purge old RPMs from the INPUT repo dir with `dnf repomanage` (keep only
-#      the newest version of each package). This modifies the input in place —
-#      unless --dry-run (which only lists what would be removed, against the
-#      staged copy) or the confirmation prompt is declined (see below)
+#   1. purge old RPMs from each Fedora-version subdir of the INPUT repo dir with
+#      `dnf repomanage` (keep only the newest version of each package *within*
+#      that releasever). The purge runs once per top-level <releasever>/ subdir
+#      (e.g. f44/, f45/), NOT on the whole tree: dnf also compares versions
+#      ACROSS Fedora releases, so a single invocation over the whole tree would
+#      treat every fc44 package as "older than" the fc45 one and delete them
+#      all. The strict repo/<releasever>/ subdir layout makes this possible —
+#      parsing the releasever out of file names alone cannot stop the
+#      cross-release purge, since repomanage still sees both at once. This
+#      modifies the input in place — unless --dry-run (which purges the
+#      throwaway staged copy and only lists what would be removed, leaving the
+#      input untouched) or the confirmation prompt is declined (see below)
 #   2. stage a COPY of the (now purged) repo dir
 #   3. reorganize the RPMs into the standard <repo>/$releasever/$basearch layout
 #      (releasever + basearch parsed from each RPM name; only x86_64 is
@@ -112,15 +120,20 @@ Options:
                        without the confirmation prompt
   -h, --help           show this help and exit
 
-The <dnf-repo-dir> is purged in place with `dnf repomanage` before it is staged
-(only the newest version of each package is kept) — unless --dry-run, which
-only lists what would be removed and leaves the input untouched, or the
-confirmation prompt is declined. The local tarball is removed automatically
-after the release is created — on success or failure.
+The <dnf-repo-dir> is purged in place by running dnf repomanage, once per
+Fedora-version subdir, keeping only the newest version of each package *within*
+that releasever. The top-level subdirs are treated as release-version groupings
+(e.g. f44/, f45/); a dir without such subdirs is purged as a whole (legacy flat
+layout). The local tarball is removed automatically after the release is created
+— on success or failure. Pass several versions together in one invocation, or a
+single version dir:
 
 Example:
-  $(basename "$0") --dry-run f44 1.1.0
-  $(basename "$0") f44 1.1.0
+  # A single Fedora-version subdir:
+  $(basename "$0") ./repo/f44 1.1.0
+  # Several versions together — each kept isolated during the purge:
+  $(basename "$0") ./repo --dry-run 2.0.0
+  $(basename "$0") ./repo 2.0.0
 EOF
 }
 
@@ -171,27 +184,33 @@ validate_version() {
 purge_old_rpms() {
   local dir="$1" prompt="$2"
   [ -d "$dir" ] || die "dir '$dir' not found"
-  # Capture repomanage's list (stdout); a non-zero exit means dnf/repomanage
-  # itself failed, which is fatal — distinct from "nothing to purge" (exit 0,
-  # empty output).
-  local to_purge
+  # Top-level grouping being checked (f44/f45/.): labels each release so its
+  # result stays self-contained in the output.
+  local grp
+  grp=$(basename -- "$dir")
+
+  # Newer builds win (-k/--keep-lowest=1); anything repomanage lists is a stale
+  # .rpm older than that newest build. Capture its paths (stdout); a non-zero
+  # exit means repomanage/dnf failed (fatal). An empty list is fine — it just
+  # means this release has nothing to purge.
+  local to_purge count
   to_purge=$(dnf repomanage -o -k 1 -- "$dir" 2>/dev/null) \
     || die "repomanage failed (is dnf installed?)"
-  # Empty / whitespace-only output means nothing is older than a kept package.
-  if [ -z "${to_purge//[[:space:]]/}" ]; then
-    echo "repomanage: nothing to purge in '$dir'"
-    return 0
+  count=$(awk 'NF{n++} END{print n+0}' <<<"$to_purge")
+
+  # One summary line per release; list the names only when there is something.
+  if [ "$count" -eq 0 ]; then
+    printf -- '- %s: nothing to purge\n' "$grp"
+    return
   fi
-  local count
-  count=$(printf '%s\n' "$to_purge" | wc -l)
-  count=$((count))
-  echo "repomanage: $count old package(s) to remove (older than the newest per package):"
-  printf '%s\n' "$to_purge" | sed 's/^/  /'
-  # Ask before touching the caller's repo, unless --force. A read EOF
-  # (non-interactive) is treated as a decline — safer than deleting.
+
+  printf -- '- %s: removing %s stale build(s), newer ones kept:\n' "$grp" "$count"
+  printf '%s\n' "$to_purge" | sed 's/^/    /'
+
+  # Interactive confirmation unless --force; a read EOF declines rather than deletes.
   if [ "$prompt" -eq 1 ] && [ "$force" -ne 1 ]; then
     local answer
-    if ! IFS= read -r -p "Purge those $count package(s) from '$dir'? [y/N] " answer; then
+    if ! IFS= read -r -p "Purge those $count from '${grp}'/'$dir'? [y/N] " answer; then
       die "aborted: no confirmation received; nothing was removed"
     fi
     case $answer in
@@ -199,8 +218,7 @@ purge_old_rpms() {
       *) die "aborted: nothing was removed" ;;
     esac
   fi
-  # Remove only regular .rpm files (repomanage lists files, but guard against
-  # any non-.rpm path it might ever emit).
+
   local n=0 path
   while IFS= read -r path; do
     [ -n "$path" ] || continue
@@ -209,16 +227,45 @@ purge_old_rpms() {
       *) continue ;;
     esac
     [ -f "$path" ] || continue
-    if rm -f -- "$path"; then
-      n=$((n + 1))
-    else
-      echo "  warning: could not remove '$path'" >&2
-    fi
+    rm -f -- "$path" || echo "  warning: could not remove '$path'" >&2
+    n=$((n + 1))
   done <<< "$to_purge"
-  if [ "$prompt" -eq 0 ]; then
-    echo "dry-run: purged the staging copy; the input '$repo_dir' was left untouched."
+  printf -- '- %s: purged %s stale build(s)\n' "$grp" "$n"
+}
+
+# Fedora release-version directories at the top level of <dir>: the subdirs
+# that name a Fedora release grouping (e.g. f44/, f45/), each holding one
+# releasever's worth of RPMs. We run `dnf repomanage` once per such subdir
+# (never on the whole tree): dnf compares versions ACROSS releases too, so a
+# single invocation would treat every fc44 package as older than the fc45 one
+# and delete them all — keeping only the newest across both releases collapses
+# entire Fedora trees. Scoping the purge to each <releasever>/ subdir keeps the
+# releases isolated, so a package's only rival is another build of the same
+# releasever for that package. With no versioned subdir present (legacy flat
+# layout) the whole dir is treated as one group (emitted as ".", which joins
+# cleanly against either $repo_dir/ or $stage_dir/input/). Prints one path,
+# RELATIVE to <dir>, per line; empty output means nothing matched.
+purge_targets() {
+  local base="$1" d nvers=0
+  base=$(cd -- "$base" && pwd) || return 0
+  shopt -s nullglob
+  local dirs=() rel
+  for d in "$base"/*/; do
+    [ -d "$d" ] || continue
+    if [[ $(basename -- "$d") =~ ^[f]?[0-9]+$ ]]; then
+      # Strip the leading $base (quoted -> literal, so its slashes are not
+      # globbed) plus the separator slash, then the trailing slash, leaving
+      # just <releasever>. A bare ${d#$base%/} leaks "%", a glob wildcard,
+      # into the pattern, and ${d#.../%} would eat only one char via "%".
+      rel="${d#"$base"/}"
+      rel="${rel%/}"
+      dirs+=("$rel"); nvers=$((nvers + 1))
+    fi
+  done
+  if [ "$nvers" -gt 0 ]; then
+    printf '%s\n' "${dirs[@]}"
   else
-    echo "purged $n package(s) from '$dir'."
+    printf '.\n'
   fi
 }
 
@@ -499,15 +546,28 @@ main() {
       die "release '${REPO_NAME}-${version}' already exists — use a new version"
     fi
   fi
+  # repomanage must run once per Fedora-version subdir (see purge_targets):
+  # running it on the whole tree would list every fc44 package as "older than"
+  # the fc45 sibling and delete them all, collapsing an entire release. Enumerate
+  # the targets from the input, then purge each against the right root. Dry-run
+  # stages one copy and purges THAT copy (leaving ./repo/ untouched); a normal
+  # run purges the input in place. Either way we stage exactly once, so the EXIT
+  # trap cleans up the single copy and no temp dir leaks across runs.
   if [ "$dry_run" -eq 1 ]; then
-    # Purge the staged copy (not the input) so --dry-run has no side effects on
-    # the user's repo yet still shows a post-purge layout.
     stage_repo
-    purge_old_rpms "$stage_dir/input" 0
+    trap cleanup EXIT
+    while IFS= read -r vdir; do
+      [ -n "$vdir" ] || continue
+      purge_old_rpms "${stage_dir}/input/$vdir" 0
+    done < <(purge_targets "$repo_dir")
+    echo "-- input left untouched; the purges above were a preview against the staging copy."
   else
-    # Purge the input in place (newest version per package kept), then stage it.
-    purge_old_rpms "$repo_dir" 1
+    while IFS= read -r vdir; do
+      [ -n "$vdir" ] || continue
+      purge_old_rpms "$repo_dir/$vdir" 1
+    done < <(purge_targets "$repo_dir")
     stage_repo
+    trap cleanup EXIT
   fi
   reorganize
   verify_repos

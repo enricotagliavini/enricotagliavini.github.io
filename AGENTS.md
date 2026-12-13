@@ -16,13 +16,17 @@ CI actions.
   Add files here freely; the deploy workflow never needs changes.
 - `scripts/release.sh <dnf-repo-dir> <version>` — local packaging + publish in
   one step (options: `-n/--notes`, `--dry-run`, `--force`, `-h/--help`; see
-  script header for the contract). **Purges old RPMs from the input dir in
-  place with `dnf repomanage` (keeps only the newest version of each package),
-  then stages a copy, reorganizes it into a per-version tree
-  (`<repo>/$releasever/$basearch`, split across three repos), regenerates
-  repodata, writes the tarball, creates the release, then removes the local
-  tarball on exit.** `--dry-run` only lists the purge (against the staged copy)
-  and leaves the input untouched; `--force` skips the confirmation prompt.
+  script header for the contract). **Stages a single repo copy and purges old
+  RPMs once per top-level `<releasever>/` subdir with `dnf repomanage` — scoped
+  so it never compares versions across releases and deletes an entire fc44/fc45
+  tree as "older"; keeps only the newest build of each package within its own
+  release, so multiple Fedoras coexist in one archive —** then reorganizes it
+  into a per-version tree (`<repo>/$releasever/$basearch`, split across three
+  repos), regenerates repodata, writes the tarball, creates the release, then
+  removes the local tarball on exit.** Exactly one copy is staged per run, so
+  the EXIT trap cleans it up without leaking scratch between runs. `--dry-run`
+  purges only the throwaway staged copy (input untouched); `--force` skips the
+  confirmation prompt.
 - `.github/workflows/deploy.yml` — the only CI. Deploys `web/` + the release
   asset to GitHub Pages (Pages source must stay "GitHub Actions"; published
   via `actions/deploy-pages`). `deploy-pages` fetches the artifact metadata via
@@ -69,17 +73,13 @@ CI actions.
 ./scripts/release.sh path/to/repo 1.1.0   # → release ai-custom-infra-1.1.0 (triggers pipeline; removes the local tarball)
 ```
 
-- `release.sh` **purges old RPMs from the input dir in place with
-  `dnf repomanage -o -k 1`** (keeps only the newest version of each package;
-  prompts for confirmation unless `--force`), then stages a copy, **reorganizes
+- `release.sh` **stages a single repo copy and purges old RPMs once per top-level `<releasever>/` subdir with `dnf repomanage -o -k 1`** (scoped — never on the whole tree, where `repomanage` would compare versions *across* releases and delete an entire fc44/fc45 tree as "older"; keeps only the newest build of each package within its own release, so multiple Fedora releases coexist in one archive); a normal run purges the input dir **in place**, while `--dry-run` purges only the throwaway staged copy (prompts for confirmation unless `--force`). Then it **reorganizes
   it into a per-version tree (`<repo>/$releasever/$basearch`) and splits its
   RPMs into the three repos (binaries, source, debuginfo), then** regenerates
   repodata with `createrepo_c` (MUST — otherwise new RPMs are invisible to dnf),
   verifies `repodata/repomd.xml` + ≥1 `.rpm` **for each repo**, then creates the
   release and removes the local tarball on exit (on success or failure, via an
-  `EXIT` trap). The input dir **is modified in place** — except under
-  `--dry-run`, which runs the purge against the throwaway staged copy and leaves
-  the input untouched. It fails hard if the tag already exists: bump the
+  `EXIT` trap). **exactly one** repo copy is staged per run (reused across all `<releasever>/` subdirs), so the EXIT trap removes it cleanly on exit — nothing leaks scratch between runs. It fails hard if the tag already exists: bump the
   version — this is checked **before** staging/packaging, so an already-published
   version never produces a tarball. It tags the release at a **fresh marker
   commit** (same tree as HEAD, unique SHA) built with `git commit-tree`. GitHub
@@ -105,8 +105,9 @@ tarball is removed automatically, so verify the live result instead:
 
 ```sh
 # live check after deploy (Pages takes ~1 min to propagate); repodata lives at
-# <repo>/$releasever/$basearch/, so point at that tree (44/x86_64 is the only
-# published tree — $releasever expands empty in an unquoted shell variable):
+# <repo>/$releasever/$basearch/ (one versioned tree per published Fedora
+# release — e.g. 44/x86_64 and 45/x86_64), so point at a live tree such as
+# 44/x86_64 or 45/x86_64 — $releasever expands empty in an unquoted shell variable):
 for repo in ai-custom-infra ai-custom-infra-source ai-custom-infra-debuginfo; do
   curl -fsS "https://enricotagliavini.github.io/repositories/$repo/44/x86_64/repodata/repomd.xml"
 done
@@ -153,12 +154,19 @@ verify them with `gpgcheck=1` + the above `gpgkey=`. If signing were ever
 removed or the key changed, all three places (`web/index.html`, `README.md`,
 this file) must change together.
 
-## Status (2026-11-13)
+## Status (2026-12-13)
 
 - Site live: https://enricotagliavini.github.io/repositories/ai-custom-infra/
   (verified: `dnf --repofrompath` repoquery against the live URL works).
 - Latest release: `ai-custom-infra-1.0.2`. Releases `1.0.0`/`1.0.1` are early
   test releases (identical content) — safe to delete if you want a clean list.
+- Multi-Fedora input supported: `repo/` may hold several top-level `<releasever>/`
+  dirs side by side (e.g. f44/ + f45/, each containing only its own Fedora's RPMs,
+  project-folder names encoding the release like `lemonade-...fc44.x86_64.rpm`).
+  Each is purged once per subdir and reorganized into its own
+  `<repo>/$releasever/$basearch/` tree, so one archive serves multiple Fedoras at
+  once — verified: `./scripts/release.sh ./repo/ --dry-run 2.0.0` keeps both f44 and
+  f45 RPMs intact.
 - Pages source: "GitHub Actions" (`actions/deploy-pages`); the `github-pages`
   environment has **no** deployment branch policy (constraint 6).
 - The three repo folders are served from `/repositories/<repo>/` (each at

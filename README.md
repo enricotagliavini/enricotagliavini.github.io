@@ -38,8 +38,10 @@ From a machine with `gh` authenticated and the DNF repo directory ready
 (RPMs in place):
 
 ```sh
-./scripts/release.sh path/to/repo 1.1.0   # stages a copy, regenerates repodata, creates release ai-custom-infra-1.1.0, removes the local tarball
+./scripts/release.sh path/to/repo 1.1.0   # stages one copy, purges old RPMs once per <releasever>/ dir (keeps only the newest build of each package within its own Fedora), regenerates repodata, creates release ai-custom-infra-1.1.0, removes the local tarball
 ```
+
+The repo may hold several `<releasever>/` dirs side by side (e.g. `f44/` and `f45/`, each containing only its own Fedora's RPMs — project-folder names encode the release, e.g. `lemonade-...fc44.x86_64.rpm`). Each becomes its own `<repo>/$releasever/$basearch/` tree inside **one** archive, so a single software version (`ai-custom-infra-1.1.0`) can serve multiple Fedoras at once. Use `--dry-run` to preview the purge against a throwaway copy without touching `path/to/repo`.
 
 Creating the release triggers the pipeline automatically; the site is live a few
 minutes later. To publish a new version, always use a new version string
