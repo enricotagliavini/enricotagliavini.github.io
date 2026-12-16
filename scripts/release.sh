@@ -72,6 +72,12 @@ SITE_URL="https://enricotagliavini.github.io/repositories/ai-custom-infra"
 # The three repos published under the archive root, in order.
 REPOS=("$REPO_NAME" "${REPO_NAME}-source" "${REPO_NAME}-debuginfo")
 
+# Seconds to wait for the interactive purge confirmation before declining. Bounds
+# the read when stdin is closed/piped/redirected and the read from /dev/tty used
+# when a controlling terminal is attached but fd 0 is redirected away — either
+# way it stops a headless run from hanging forever if nobody answers.
+PROMPT_TIMEOUT=60
+
 # Project root (dir holding this scripts/), used for paths relative to here.
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 
@@ -207,15 +213,43 @@ purge_old_rpms() {
   printf -- '- %s: removing %s stale build(s), newer ones kept:\n' "$grp" "$count"
   printf '%s\n' "$to_purge" | sed 's/^/    /'
 
-  # Interactive confirmation unless --force; a read EOF declines rather than deletes.
+  # Confirmation unless --force. The prompt is printed to stderr so it is always
+  # visible. `read` may hit EOF on a closed/redirected stdin: under `set -e` a
+  # bare `read` there returns non-zero and aborts the script right here (the
+  # original "prompt then immediate exit" bug), so every read is `|| true`. A
+  # value typed with no trailing newline (e.g. `printf 'y' | $0`) still lands in
+  # `$answer` because the exit status is swallowed. When stdin is a real
+  # controlling terminal we wait for the user indefinitely; otherwise (closed,
+  # piped, or redirected stdin) the read is bounded by PROMPT_TIMEOUT so a
+  # closed fd or a parent that never writes cannot hang. If that bounded read
+  # (or an EOF) yields nothing but a controlling terminal is attached at
+  # /dev/tty, we read from there instead, so a run whose fd 0 is redirected
+  # away from the terminal can still confirm interactively.
   if [ "$prompt" -eq 1 ] && [ "$force" -ne 1 ]; then
-    local answer
-    if ! IFS= read -r -p "Purge those $count from '${grp}'/'$dir'? [y/N] " answer; then
-      die "aborted: no confirmation received; nothing was removed"
+    local answer=""
+    printf "Purge those %s from '%s'/'%s'? [y/N] " "$count" "$grp" "$dir" >&2
+    if [[ -t 0 ]]; then
+      # Real controlling terminal: wait indefinitely for the user. `read` may
+      # still hit EOF (e.g. stdin redirected to /dev/null); `|| true` keeps
+      # `set -e` from aborting the script here.
+      IFS= read -r answer || true
+    else
+      # stdin is closed, piped, or redirected — bound the wait so a closed fd
+      # or a parent that opens stdin without ever writing can't hang forever.
+      # `|| true` swallows the EOF exit status and keeps a value typed with no
+      # trailing newline (e.g. `printf 'y' | $0`).
+      IFS= read -t "$PROMPT_TIMEOUT" -r answer || true
+    fi
+    # A closed stdin (fd 0 redirected away) can still have a controlling
+    # terminal attached at /dev/tty: read from there so interactive runs aren't
+    # starved by a redirected-away stdin. `-t` bounds this too, so a terminal
+    # with no one answering (headless CI) declines instead of hanging.
+    if [ -z "$answer" ] && [ -e /dev/tty ]; then
+      IFS= read -t "$PROMPT_TIMEOUT" -r answer < /dev/tty || true
     fi
     case $answer in
       [Yy]|[Yy][Ee][Ss]) ;;
-      *) die "aborted: nothing was removed" ;;
+      *) die "aborted: no confirmation (expected y/yes); nothing was removed. Re-run interactively, pipe an answer (e.g. \`printf 'y\\n' | $0 ...\`), or pass --force." ;;
     esac
   fi
 
