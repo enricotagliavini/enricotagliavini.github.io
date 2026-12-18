@@ -64,6 +64,7 @@ baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra/$release
 enabled=1
 gpgcheck=1
 gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra/rpm-sign-key.pub
+metadata_expire=6h
 
 [ai-custom-infra-source]
 name=AI Custom Infra - Source

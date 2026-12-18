@@ -42,6 +42,11 @@ REPO_SECTION = {
     "ai-custom-infra-debuginfo": ("AI Custom Infra - Debuginfo", "0"),
 }
 
+# dnf caches repo metadata for 48h by default; the binaries repo ships new RPMs
+# often enough that clients should re-check sooner (6h). Source/debuginfo are
+# opt-in and rarely used, so they keep dnf's default.
+METADATA_EXPIRE = {"ai-custom-infra": "6h"}
+
 BASE_URL = "https://enricotagliavini.github.io/repositories"
 
 # <style> shared by the three per-repo listings (kept in one place so they
@@ -102,7 +107,7 @@ def render_repo_file() -> str:
     sections = []
     for repo in REPOS:
         name, enabled = REPO_SECTION[repo]
-        sections.append(
+        section = (
             f"[{repo}]\n"
             f"name={name}\n"
             f"baseurl={BASE_URL}/{repo}/$releasever/$basearch/\n"
@@ -110,6 +115,9 @@ def render_repo_file() -> str:
             "gpgcheck=1\n"
             f"gpgkey={BASE_URL}/{repo}/rpm-sign-key.pub\n"
         )
+        if repo in METADATA_EXPIRE:
+            section += f"metadata_expire={METADATA_EXPIRE[repo]}\n"
+        sections.append(section)
     return "\n\n".join(sections) + "\n"
 
 
