@@ -5,38 +5,31 @@ Project: GitHub Pages site hosting a self-produced DNF RPM repository
 maintenance and dependability** — reliable, few moving parts, no third-party
 CI actions.
 
-- **Keep documentation in sync with code.** This file, `README.md`, and the
-  script headers are user-facing contracts describing the same behavior. When
-  you change behavior, update the docs that describe it in the same commit —
-  out-of-date docs here mislead the next edit, so this file is worse than none.
+- **One source of truth per fact.** Behavior contracts live in the code that
+  implements them: the `scripts/release.sh` header, the
+  `.github/workflows/deploy.yml` header, the `scripts/build-site.py`
+  docstring/constants. This file and `README.md` point at them — they never
+  restate them. When behavior changes, update the canonical home in the same
+  commit; the pointers then stay valid. If a fact shows up in two files,
+  consolidate it into one.
 
 ## Layout
 
 - `web/` — static site content; the workflow copies it verbatim to the site root.
   Add files here freely; the deploy workflow never needs changes.
 - `scripts/release.sh <dnf-repo-dir> <version>` — local packaging + publish in
-  one step (options: `-n/--notes`, `--dry-run`, `--force`, `-h/--help`; see
-  script header for the contract). **Stages a single repo copy and purges old
-  RPMs once per top-level `<releasever>/` subdir with `dnf repomanage` — scoped
-  so it never compares versions across releases and deletes an entire fc44/fc45
-  tree as "older"; keeps only the newest build of each package within its own
-  release, so multiple Fedoras coexist in one archive —** then reorganizes it
-  into a per-version tree (`<repo>/$releasever/$basearch`, split across three
-  repos), regenerates repodata, writes the tarball, creates the release, then
-  removes the local tarball on exit.** Exactly one copy is staged per run, so
-  the EXIT trap cleans it up without leaking scratch between runs. `--dry-run`
-  purges only the throwaway staged copy (input untouched); `--force` skips the
-  confirmation prompt.
-- `.github/workflows/deploy.yml` — the only CI. Deploys `web/` + the release
-  asset to GitHub Pages (Pages source must stay "GitHub Actions"; published
-  via `actions/deploy-pages`). `deploy-pages` fetches the artifact metadata via
-  the eventually-consistent **twirp** control-service (a DIFFERENT backend than
-  the REST API the readiness poll queries), so the poll can pass while
-  deploy-pages' read returns zero; deploy-pages@v5 does not retry that fetch, so
-  the deploy step **retries (3 attempts, ~20s apart)** to close that residual
-  race. The readiness poll (`Wait for Pages artifact to be ready`, gated by
-  `actions: read`) is kept as a cheap early hedge. A manual re-run is now only
-  needed in the rare case all 3 attempts fail.
+  one step (options: `-n/--notes`, `--dry-run`, `--force`, `-h/--help`). The
+  full contract — purge, staging, reorganization, repodata, signing, tarball
+  cleanup — is in the script header.
+- `scripts/build-site.py` — generates the per-repo package listings and the
+  combined `.repo` file in the workflow's Build step. The client install
+  contract (the `.repo` contents) is defined here (`REPO_SECTION`,
+  `METADATA_EXPIRE`, `render_repo_file`) — change the generator, never paste
+  the file into docs.
+- `.github/workflows/deploy.yml` — the only CI; deploys `web/` + the latest
+  release asset to GitHub Pages (Pages source must stay "GitHub Actions").
+  Why the deploy step retries 3× (the twirp metadata-fetch race) and why both
+  triggers exist: see the file header.
 - `dist/` — tarball output (gitignored, never committed).
 
 ## Hard constraints (do not break)
@@ -73,28 +66,9 @@ CI actions.
 ./scripts/release.sh path/to/repo 1.1.0   # → release ai-custom-infra-1.1.0 (triggers pipeline; removes the local tarball)
 ```
 
-- `release.sh` **stages a single repo copy and purges old RPMs once per top-level `<releasever>/` subdir with `dnf repomanage -o -k 1`** (scoped — never on the whole tree, where `repomanage` would compare versions *across* releases and delete an entire fc44/fc45 tree as "older"; keeps only the newest build of each package within its own release, so multiple Fedora releases coexist in one archive); a normal run purges the input dir **in place**, while `--dry-run` purges only the throwaway staged copy (prompts for confirmation unless `--force`). Then it **reorganizes
-  it into a per-version tree (`<repo>/$releasever/$basearch`) and splits its
-  RPMs into the three repos (binaries, source, debuginfo), then** regenerates
-  repodata with `createrepo_c` (MUST — otherwise new RPMs are invisible to dnf),
-  verifies `repodata/repomd.xml` + ≥1 `.rpm` **for each repo**, then creates the
-  release and removes the local tarball on exit (on success or failure, via an
-  `EXIT` trap). **exactly one** repo copy is staged per run (reused across all `<releasever>/` subdirs), so the EXIT trap removes it cleanly on exit — nothing leaks scratch between runs. It fails hard if the tag already exists: bump the
-  version — this is checked **before** staging/packaging, so an already-published
-  version never produces a tarball. It tags the release at a **fresh marker
-  commit** (same tree as HEAD, unique SHA) built with `git commit-tree`. GitHub
-  Pages caches a deployment per commit SHA and skips re-deploying a SHA it
-  already served — tagging main's already-served HEAD would make the release
-  deploy a no-op. The marker is a bare commit (no branch): `main` history stays
-  clean, and git pushes it alongside the tag so it stays reachable for the
-  workflow's checkout. If that push fails, the local tag is removed (nothing was
-  published yet), so the same version can be retried cleanly; a successful push
-  leaves it in place.
-- Two triggers, **non-redundant**: `push: main` deploys home-page edits (which
-  create no release) and always redeploys the latest release asset;
-  `release: published` deploys a freshly published release. Publishing a release
-  does **not** push `main`, so the release trigger is required — and with the
-  marker commit it now fires on a never-deployed SHA, so it no longer no-ops.
+`release.sh` validates everything locally (repodata + ≥1 RPM per repo,
+archive-root layout) and fails hard before packaging if the tag already exists
+— bump the version. Full contract: script header.
 
 ## Verifying a release (after publishing)
 
@@ -115,73 +89,13 @@ done
 dnf --disablerepo='*' --repofrompath=aci,https://enricotagliavini.github.io/repositories/ai-custom-infra/44/x86_64/ repoquery -l
 ```
 
-## Client install contract (keep in sync with `web/index.html` and README.md)
+## Client install contract
 
-```ini
-[ai-custom-infra]
-name=AI Custom Infra
-baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra/$releasever/$basearch/
-enabled=1
-gpgcheck=1
-gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra/rpm-sign-key.pub
-metadata_expire=6h
-
-[ai-custom-infra-source]
-name=AI Custom Infra - Source
-baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra-source/$releasever/$basearch/
-enabled=0
-gpgcheck=1
-gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra-source/rpm-sign-key.pub
-
-[ai-custom-infra-debuginfo]
-name=AI Custom Infra - Debuginfo
-baseurl=https://enricotagliavini.github.io/repositories/ai-custom-infra-debuginfo/$releasever/$basearch/
-enabled=0
-gpgcheck=1
-gpgkey=https://enricotagliavini.github.io/repositories/ai-custom-infra-debuginfo/rpm-sign-key.pub
-```
-
-Each baseurl ends in the literal `$releasever/$basearch`: the generated file is
-the mirror of what `scripts/build-site.py` emits, which writes that template
-verbatim and never substitutes concrete values — `dnf` expands them at runtime
-from the client's OS/arch. Clients using the old flat URLs (e.g.
-`.../repositories/ai-custom-infra/`) no longer resolve; `repodata/` now lives
-under the versioned tree. The per-repo `gpgkey=` points at
-`<repo>/rpm-sign-key.pub` (a stable URL independent of `$releasever`), which is
-served alongside the repos and ships inside every archive.
-
-All RPMs are signed with Enrico's OpenPGP key (id BA6964F5F824913C); clients
-verify them with `gpgcheck=1` + the above `gpgkey=`. If signing were ever
-removed or the key changed, all three places (`web/index.html`, `README.md`,
-this file) must change together.
-
-## Status (2026-12-13)
-
-- Site live: https://enricotagliavini.github.io/repositories/ai-custom-infra/
-  (verified: `dnf --repofrompath` repoquery against the live URL works).
-- Latest release: `ai-custom-infra-1.0.2`. Releases `1.0.0`/`1.0.1` are early
-  test releases (identical content) — safe to delete if you want a clean list.
-- Multi-Fedora input supported: `repo/` may hold several top-level `<releasever>/`
-  dirs side by side (e.g. f44/ + f45/, each containing only its own Fedora's RPMs,
-  project-folder names encoding the release like `lemonade-...fc44.x86_64.rpm`).
-  Each is purged once per subdir and reorganized into its own
-  `<repo>/$releasever/$basearch/` tree, so one archive serves multiple Fedoras at
-  once — verified: `./scripts/release.sh ./repo/ --dry-run 2.0.0` keeps both f44 and
-  f45 RPMs intact.
-- Pages source: "GitHub Actions" (`actions/deploy-pages`); the `github-pages`
-  environment has **no** deployment branch policy (constraint 6).
-- The three repo folders are served from `/repositories/<repo>/` (each at
-  `ai-custom-infra/`, `ai-custom-infra-source/`, `ai-custom-infra-debuginfo/`),
-  each with a package listing (`index.html`, generated by
-  `scripts/build-site.py` in the workflow's Build step — GitHub Pages has no
-  directory autoindex). The repos landing page is static content in
-  `web/repositories/index.html`.
-- A landing page (`/repositories/index.html`) links to the three repos and to
-  the combined `.repo` file. It is static content in `web/repositories/index.html`
-  (copied verbatim by the workflow), so it is available even before the first
-  release; the per-repo listings and `.repo` file are generated at build time.
-- A downloadable DNF repo file (`ai-custom-infra.repo`) — the combined
-  three-section file above — is generated by `scripts/build-site.py` in the
-  workflow's Build step and served from the main repo folder at
-  `https://enricotagliavini.github.io/repositories/ai-custom-infra/ai-custom-infra.repo`;
-  the landing page links to it (same client-install contract as above).
+The contract **is** the generated `ai-custom-infra.repo` file, served at
+`https://enricotagliavini.github.io/repositories/ai-custom-infra/ai-custom-infra.repo`
+and linked from the landing page and every repo listing. Its content is defined
+solely by `scripts/build-site.py` — change the generator, never restate the
+file here or in README. Clients drop it into `/etc/yum.repos.d/` and run
+`dnf makecache`. RPMs are signed (`gpgcheck=1` + a per-repo `gpgkey=`); the
+signing contract (key, keyring requirements, where the public key is served)
+lives in the `release.sh` header.

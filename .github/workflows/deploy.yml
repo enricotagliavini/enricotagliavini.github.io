@@ -14,6 +14,10 @@
 #   - push: main -> redeploy web/ with the latest release's asset
 #     (static site only while no release exists).
 #
+# The two triggers are non-redundant: publishing a release does not push
+# `main`, so `release: published` is what deploys new RPMs; `push: main`
+# covers edits to `web/`, which create no release.
+#
 # Only dependencies: first-party actions/* (checkout, upload-pages-artifact,
 # deploy-pages) + preinstalled runner tools (gh, zstd, tar). See AGENTS.md
 # for the invariants.
